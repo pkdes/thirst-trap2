@@ -24,6 +24,7 @@ await env.withSecurityRulesDisabled(async ctx => {
   await setDoc(doc(db, 'users/stranger'), { householdId: HOUSE_B });
   await setDoc(doc(db, 'households', HOUSE_A), { name: 'Amy', members: ['amy', 'pujan'] });
   await setDoc(doc(db, 'households', HOUSE_B), { name: 'Other', members: ['stranger'] });
+  await setDoc(doc(db, 'households', 'FULL10'), { name: 'Full', members: Array.from({ length: 10 }, (_, i) => 'm' + i) });
   await setDoc(doc(db, 'plants/plantA'), { householdId: HOUSE_A, name: 'Alma' });
   await setDoc(doc(db, 'plants/plantB'), { householdId: HOUSE_B, name: 'Bruno' });
   await setDoc(doc(db, 'wateringLogs/logA'), { householdId: HOUSE_A, plantId: 'plantA' });
@@ -72,18 +73,74 @@ await check('signed-out CANNOT read households', () => assertFails(getDoc(doc(an
 
 console.log('\n--- invite-code join flow still works ---');
 const newbie = env.authenticatedContext('newbie').firestore();
+const intruder2 = env.authenticatedContext('intruder2').firestore();
 await check('a signed-in user can GET a household by its invite code', () =>
   assertSucceeds(getDoc(doc(newbie, 'households/' + HOUSE_B))));
 await check('but CANNOT enumerate households', () =>
   assertFails(getDocs(collection(newbie, 'households'))));
+await check('newbie CANNOT take over a 1-member household by replacing its member', () =>
+  assertFails(updateDoc(doc(newbie, 'households/' + HOUSE_B), { members: ['newbie'] })));
+await check('newbie CANNOT rename a household while joining', () =>
+  assertFails(updateDoc(doc(newbie, 'households/' + HOUSE_B), { members: ['stranger', 'newbie'], name: 'Mine' })));
 await check('newbie can join a household with room (adds self)', () =>
   assertSucceeds(updateDoc(doc(newbie, 'households/' + HOUSE_B), { members: ['stranger', 'newbie'] })));
-await check('newbie CANNOT join a FULL household', () =>
-  assertFails(updateDoc(doc(newbie, 'households/' + HOUSE_A), { members: ['amy', 'pujan', 'newbie'] })));
+await check('newbie CANNOT join a FULL (10-member) household', () =>
+  assertFails(updateDoc(doc(newbie, 'households/FULL10'),
+    { members: [...Array.from({ length: 10 }, (_, i) => 'm' + i), 'newbie'] })));
+await check('newbie can join a household that already has 2 members (cap is 10)', () =>
+  assertSucceeds(updateDoc(doc(newbie, 'households/' + HOUSE_A), { members: ['amy', 'pujan', 'newbie'] })));
+await check('a joiner CANNOT add someone else along with themselves', () =>
+  assertFails(updateDoc(doc(intruder2, 'households/' + HOUSE_B), { members: ['stranger', 'newbie', 'intruder2', 'extra'] })));
 await check('newbie can create their own household', () =>
   assertSucceeds(setDoc(doc(newbie, 'households/CCC333'), { name: 'New', members: ['newbie'] })));
 await check('newbie CANNOT create a household owned by someone else', () =>
   assertFails(setDoc(doc(newbie, 'households/DDD444'), { name: 'X', members: ['amy'] })));
+
+console.log('\n--- user doc: householdId must be a household that lists you ---');
+const intruder = env.authenticatedContext('intruder').firestore();
+await check('intruder CANNOT point their user doc at a household they are not in', () =>
+  assertFails(setDoc(doc(intruder, 'users/intruder'), { householdId: HOUSE_A, displayName: 'X' })));
+await check('so intruder still CANNOT read that household\'s plants', () =>
+  assertFails(getDoc(doc(intruder, 'plants/plantA'))));
+await check('amy CANNOT switch her user doc to another household', () =>
+  assertFails(updateDoc(doc(amy, 'users/amy'), { householdId: HOUSE_B })));
+await check('amy can update her own notification settings', () =>
+  assertSucceeds(updateDoc(doc(amy, 'users/amy'), { 'notifications.enabled': true, 'notifications.time': 'morning' })));
+await check('amy CANNOT add arbitrary keys to her user doc', () =>
+  assertFails(updateDoc(doc(amy, 'users/amy'), { isAdmin: true })));
+await check('newbie (now a member of B) can set householdId to B', () =>
+  assertSucceeds(setDoc(doc(newbie, 'users/newbie'), { householdId: HOUSE_B, displayName: 'N', email: 'n@x', photoURL: null })));
+await check('newbie can set householdId to the household they created', () =>
+  assertSucceeds(setDoc(doc(newbie, 'users/newbie'), { householdId: 'CCC333', displayName: 'N' })));
+
+console.log('\n--- care log edits ---');
+const { Timestamp } = await import('firebase/firestore');
+await env.withSecurityRulesDisabled(async ctx => {
+  await setDoc(doc(ctx.firestore(), 'wateringLogs/logEdit'),
+    { householdId: HOUSE_A, plantId: 'plantA', wateredAt: Timestamp.now(), loggedBy: { userId: 'amy' } });
+});
+await check('amy can change the date of her household\'s log', () =>
+  assertSucceeds(updateDoc(doc(amy, 'wateringLogs/logEdit'),
+    { wateredAt: Timestamp.fromDate(new Date(2026, 0, 1, 12)), editedBy: 'amy', editedAt: Timestamp.now() })));
+await check('amy CANNOT re-point a log at another plant', () =>
+  assertFails(updateDoc(doc(amy, 'wateringLogs/logEdit'), { plantId: 'plantB' })));
+await check('amy CANNOT rewrite who logged it', () =>
+  assertFails(updateDoc(doc(amy, 'wateringLogs/logEdit'), { loggedBy: { userId: 'pujan' } })));
+await check('amy CANNOT set the date to a non-timestamp', () =>
+  assertFails(updateDoc(doc(amy, 'wateringLogs/logEdit'), { wateredAt: 'yesterday' })));
+await check('stranger CANNOT edit amy\'s log', () =>
+  assertFails(updateDoc(doc(stranger, 'wateringLogs/logEdit'), { wateredAt: Timestamp.now() })));
+await check('amy can delete her household\'s log', () =>
+  assertSucceeds(deleteDoc(doc(amy, 'wateringLogs/logEdit'))));
+
+console.log('\n--- calendar month query ---');
+await check('amy can query a month of her household\'s watering logs', () =>
+  assertSucceeds(getDocs(query(collection(amy, 'wateringLogs'), where('householdId', '==', HOUSE_A),
+    where('wateredAt', '>=', Timestamp.fromDate(new Date(2026, 10, 1))),
+    where('wateredAt', '<', Timestamp.fromDate(new Date(2026, 11, 1)))))));
+await check('stranger CANNOT run that query on amy\'s household', () =>
+  assertFails(getDocs(query(collection(stranger, 'wateringLogs'), where('householdId', '==', HOUSE_A),
+    where('wateredAt', '>=', Timestamp.fromDate(new Date(2026, 10, 1)))))));
 
 console.log(`\n${pass} passed, ${fail} failed\n`);
 await env.cleanup();
